@@ -1,0 +1,118 @@
+import os
+
+import requests
+
+from models import Classification, EnrichedHit
+
+_BUCKET_DECORATION = {
+    "competitor_mention": ("Competitor Mention", "👀"),
+    "lead_signal":        ("Lead Signal",        "🎯"),
+    "icp_discussion":     ("ICP Discussion",     "📊"),
+}
+
+_ALERT_CHANNEL = "#reddit-alerts"
+
+
+def _channel_label(hit) -> str:
+    """Render the source-channel string in a way that makes sense for the
+    platform — 'r/sub' for Reddit, '🟧 Hacker News' for HN, 'SO [tag]' for
+    Stack Overflow."""
+    src = getattr(hit, "source", "") or ""
+    if src == "hacker_news":
+        return "🟧 Hacker News"
+    if src == "stackoverflow":
+        # subreddit field carries 'so:<tag>' — strip the prefix for display
+        tag = (hit.subreddit or "").removeprefix("so:") or "?"
+        return f"Stack Overflow [{tag}]"
+    if src == "reddit_comments_rss":
+        return f"r/{hit.subreddit} (comment)"
+    return f"r/{hit.subreddit}"
+
+
+def _get_alert_url() -> str | None:
+    return os.environ.get("SLACK_WEBHOOK_ALERTS") or None
+
+
+def _decoration(bucket: str) -> tuple[str, str]:
+    return _BUCKET_DECORATION.get(bucket, (bucket.replace("_", " ").title(), "🔔"))
+
+
+def _author_label(hit) -> str | None:
+    if not hit.author:
+        return None
+    src = getattr(hit, "source", "") or ""
+    if src.startswith("reddit") or src in ("rss_sub", "rss_search"):
+        return f"by u/{hit.author}"
+    # HN / SO / generic — bare username, no u/ prefix.
+    return f"by {hit.author}"
+
+
+def _format(hit, cls: Classification, label: str, emoji: str) -> str:
+    lines = [f"{emoji} *{label}* — {_channel_label(hit)}"]
+    lines.append(f"*{hit.title}*")
+    author = _author_label(hit)
+    if author:
+        lines.append(author)
+    snippet = (hit.body or "").strip().replace("\n", " ")[:300]
+    if snippet:
+        lines.append(f"> {snippet}")
+    lines.append(f"<{hit.permalink}|Open post>")
+    meta = []
+    if cls.mentioned_competitors:
+        meta.append(f"Competitors: {', '.join(cls.mentioned_competitors)}")
+    if cls.buyer_persona_hint and cls.buyer_persona_hint != "unknown":
+        meta.append(f"Persona: {cls.buyer_persona_hint}")
+    if cls.company_size_hint and cls.company_size_hint != "unknown":
+        meta.append(f"Size: {cls.company_size_hint}")
+    if cls.sentiment:
+        meta.append(f"Sentiment: {cls.sentiment}")
+    if meta:
+        lines.append(" · ".join(meta))
+    return "\n".join(lines)
+
+
+def post_alert(
+    enriched: EnrichedHit,
+    cls: Classification,
+) -> str | None:
+    """Post every non-noise alert to the single alerts webhook. The bucket
+    label + emoji in the message header lets readers still scan by category.
+    Returns the channel name on success, None on skip/error.
+    """
+    url = _get_alert_url()
+    if not url:
+        print(f"[slack] SLACK_WEBHOOK_ALERTS not set; skipping alert for {enriched.hit.post_id}")
+        return None
+    label, emoji = _decoration(cls.bucket)
+    text = _format(enriched.hit, cls, label, emoji)
+    payload = {"text": text}
+    try:
+        resp = requests.post(url, json=payload, timeout=10)
+        resp.raise_for_status()
+        return _ALERT_CHANNEL
+    except Exception as e:
+        print(f"[slack] post_alert error for {enriched.hit.post_id}: {e}")
+        return None
+
+
+def post_health(summary: str) -> None:
+    url = os.environ.get("SLACK_WEBHOOK_HEALTH")
+    if not url:
+        return
+    try:
+        resp = requests.post(url, json={"text": f"🩺 Reddit monitor\n{summary}"}, timeout=10)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"[slack] post_health error: {e}")
+
+
+def post_digest(summary: str) -> None:
+    url = os.environ.get("SLACK_WEBHOOK_DIGEST") or _get_alert_url()
+    if not url:
+        print("[slack] no digest or alerts webhook configured; skipping")
+        return
+    try:
+        resp = requests.post(url, json={"text": summary}, timeout=10)
+        resp.raise_for_status()
+    except Exception as e:
+        print(f"[slack] post_digest error: {e}")
